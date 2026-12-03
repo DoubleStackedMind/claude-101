@@ -13,7 +13,7 @@
 
 | ID | Decision | Outcome | Scope |
 |----|----------|---------|-------|
-| D0 | Backend language/runtime | 🟢 **Python** (3.14, FastAPI, Pydantic v2, SQLAlchemy 2.0 async, Alembic, uv workspace) replaces .NET 10 / ASP.NET Core. All service docs updated. | Cross-cutting |
+| D0 | Backend language/runtime | 🟢 **Python** (3.14, FastAPI, Pydantic v2, SQLAlchemy 2.0 async, Alembic, uv workspace) replaces .NET 10 / ASP.NET Core. All service docs updated. See [ADR](docs/adr/261203-use-python-for-backend-services.md). | Cross-cutting |
 
 ---
 
