@@ -3,9 +3,9 @@
 > Collaborative design documents: Yjs CRDT relay, presence, and snapshot persistence.
 > Read [Platform Conventions](./00-platform-conventions.md) first.
 
-**Status:** Draft · **Runtime:** .NET 10 / ASP.NET Core + SignalR
+**Status:** Draft · **Runtime:** Python 3.14 / FastAPI + python-socketio
 **Owns:** documents, document membership/permissions, snapshot persistence
-**Depends on:** PostgreSQL (own DB), Redis Real-time (R2), Redis Cache (R1)
+**Depends on:** PostgreSQL (own DB), Redis Real-time (R2), Redis Cache (R1), Redis Streams (R3)
 
 ---
 
@@ -14,25 +14,32 @@
 The Figma-like half of CollabHub. Hosts real-time, conflict-free collaborative editing of
 design documents.
 
-**Critical design point:** the **CRDT merge logic lives entirely in the Yjs client library**.
-This service is a **relay + persistence layer**, not a merge engine. It moves opaque Yjs
-binary updates between clients and periodically snapshots document state to Postgres. It does
-not interpret or merge the document's internal structure.
+**Critical design point:** the **CRDT merge semantics live in Yjs**. This service is a
+**relay + persistence layer**, not an editor: it moves Yjs binary updates between clients and
+periodically snapshots document state to Postgres. It never interprets the document's
+internal structure (layers, components). It does, however, hold a server-side Yjs document
+per active doc (via **pycrdt**, the Python binding to the Rust `y-crdt`/Yrs implementation) so
+it can answer the sync handshake with real state vectors and diffs and compact snapshots —
+see §2.
 
 **Owns:** document metadata, membership/permissions, persisted Yjs state (snapshots),
 awareness/presence routing.
-**Does NOT own:** the document's semantic structure (layers/components live inside the Yjs
-doc, opaque to the backend), thumbnails/exports (Asset + Worker), font/image blobs (Asset).
+**Produces:** export jobs to `jobs:export`; (if canvas search is enabled) `document.index` jobs
+to `jobs:index`.
+**Does NOT own:** the document's semantic structure (opaque to the backend), thumbnails/exports
+rendering (Worker), font/image blobs (Asset).
 
 ---
 
 ## 2. Runtime & Dependencies
-- ASP.NET Core REST (metadata + lifecycle) + SignalR hub (`CanvasHub`) on the R2 backplane.
-- EF Core + Npgsql; Yjs state stored as `bytea`/JSONB (see §4).
-- StackExchange.Redis: R2 (relay backplane + awareness), R1 (active-doc cache).
-- The server treats Yjs updates as opaque `byte[]`. It does **not** need a server-side Yjs
-  implementation for correctness; an optional server-side `Ydotnet`/`y-crdt` binding may be
-  used only to compute compacted snapshots (see Open Decisions).
+- FastAPI REST (metadata + lifecycle) + a Socket.IO server mounted at
+  `/realtime/canvas/socket.io` on the R2 backplane.
+- SQLAlchemy 2.0 (async) + asyncpg; Yjs state stored as `bytea` (see §4).
+- `redis.asyncio`: R1 (active-doc cache), R3 (export/index jobs); R2 via `AsyncRedisManager`.
+- **pycrdt** for server-side Yjs: applying updates, computing state vectors and diffs
+  (`SyncStep2`), and producing compacted snapshots. The sync handshake as specified in §3.2
+  *requires* this — without it the server can only replay the full stored state and cannot
+  compute a state vector. pycrdt calls are CPU-bound; large merges run via `asyncio.to_thread`.
 
 ---
 
@@ -47,39 +54,48 @@ doc, opaque to the backend), thumbnails/exports (Asset + Worker), font/image blo
 | GET | `/documents/{id}` | doc viewer | Metadata (name, owner, updatedAt, members). |
 | PATCH | `/documents/{id}` | doc editor | Rename / move / change visibility. |
 | DELETE | `/documents/{id}` | doc owner | Soft-delete. |
-| GET | `/documents/{id}/snapshot` | doc viewer | Latest persisted Yjs state (binary) for initial load over REST. |
+| GET | `/documents/{id}/snapshot` | doc viewer | Latest persisted Yjs state (`application/octet-stream`) for initial load over REST. |
 | GET | `/documents/{id}/members` | doc viewer | Membership + roles. |
 | POST | `/documents/{id}/members` | doc owner/editor | Share with a user/role. |
 | DELETE | `/documents/{id}/members/{userId}` | doc owner | Unshare. |
-| POST | `/documents/{id}/export` | doc viewer | Enqueue export job (PNG/SVG/PDF) → returns job id. |
+| POST | `/documents/{id}/export` | doc viewer | Enqueue export job (PNG/SVG/PDF) → `202` with job id. |
 
-### 3.2 SignalR Hub — `CanvasHub` (path `/hubs/canvas`)
+Internal (`/internal/v1`, service token — Conventions §5.4):
 
-The sync protocol mirrors the Yjs sync protocol carried over SignalR. All update payloads are
-`byte[]` (Yjs binary), opaque to the server.
+| Method | Path | Scope | Purpose |
+|--------|------|-------|---------|
+| GET | `/documents/{id}/snapshot` | `canvas:read` | Current Yjs state for the Worker's export renderer. |
+| POST | `/retention/sweep` | `canvas:retention` | Hard-delete documents soft-deleted past policy. |
 
-**Client → Server**
+### 3.2 Real-time (Socket.IO) — path `/realtime/canvas/socket.io`
 
-| Method | Args | Effect |
-|--------|------|--------|
-| `JoinDocument(documentId)` | guid | Authorize, join groups `doc:{id}` + `presence:{id}`. Server responds with `SyncStep1` (its state vector). |
-| `SyncStep1(documentId, stateVector)` | guid, byte[] | Client/server exchange of state vectors; server replies `SyncStep2` with the diff it holds. |
-| `SyncUpdate(documentId, update)` | guid, byte[] | Broadcast a Yjs update to others in `doc:{id}` and buffer it for snapshotting. |
-| `AwarenessUpdate(documentId, awareness)` | guid, byte[] | Cursor/selection/presence; fan out to `presence:{id}`; **not persisted**. |
-| `LeaveDocument(documentId)` | guid | Leave groups; emit awareness removal. |
+The sync protocol mirrors the standard Yjs sync protocol (step 1 / step 2 / update) carried
+over Socket.IO events. All Yjs payloads are `bytes` sent as Socket.IO binary attachments.
 
-**Server → Client (events)**
+**Client → Server events**
+
+| Event | Payload | Effect |
+|-------|---------|--------|
+| `JoinDocument` | `{ documentId }` | Authorize, enter rooms `doc:{id}` + `presence:{id}`. Server emits `SyncStep1` (its state vector). |
+| `SyncStep1` | `{ documentId, stateVector: bytes }` | Client's state vector; server replies `SyncStep2` with the updates the client is missing. |
+| `SyncStep2` | `{ documentId, update: bytes }` | Client's reply to the server's `SyncStep1`: the updates the server is missing (e.g. offline edits). Applied and relayed like `SyncUpdate`. |
+| `SyncUpdate` | `{ documentId, update: bytes }` | Apply to the server doc, broadcast to others in `doc:{id}`, append to the update log. Viewers are rejected. |
+| `AwarenessUpdate` | `{ documentId, awareness: bytes }` | Cursor/selection/presence; fan out to `presence:{id}`; **not persisted**. |
+| `LeaveDocument` | `{ documentId }` | Leave rooms; emit awareness removal. |
+
+**Server → Client events**
 
 | Event | Payload | Notes |
 |-------|---------|-------|
-| `SyncStep1` | `byte[]` (state vector) | Sent on join so the client can compute its diff. |
-| `SyncStep2` | `byte[]` (update) | The server's buffered/persisted state as a Yjs update. |
-| `Update` | `byte[]` | A peer's `SyncUpdate`, relayed. |
-| `AwarenessUpdate` | `byte[]` | A peer's awareness, relayed. |
-| `PeerLeft` | `{ userId }` | For clearing remote cursors. |
+| `SyncStep1` | `bytes` (state vector) | Sent on join so the client can compute what the server is missing. |
+| `SyncStep2` | `bytes` (update) | The updates the client is missing, computed from its state vector. |
+| `Update` | `bytes` | A peer's `SyncUpdate`/`SyncStep2`, relayed. |
+| `AwarenessUpdate` | `bytes` | A peer's awareness, relayed. |
+| `PeerLeft` | `{ userId }` | For clearing remote cursors. Also emitted on disconnect. |
 
-**Join sequence:** client `JoinDocument` → server `SyncStep1` → client `SyncStep1`/`SyncStep2`
-exchange → steady state where `SyncUpdate`/`Update` flow both ways. New updates are relayed via
+**Join sequence:** client `JoinDocument` → server `SyncStep1` → client sends `SyncStep1`
+(its state vector) and `SyncStep2` (diff against the server's vector) → server replies
+`SyncStep2` → steady state where `SyncUpdate`/`Update` flow both ways. Updates are relayed via
 the R2 backplane so any pod can serve any client.
 
 ---
@@ -114,17 +130,19 @@ CREATE TABLE document_state (
     yjs_state     bytea NOT NULL,            -- compacted Yjs document (binary)
     state_vector  bytea NOT NULL,            -- for fast SyncStep1
     snapshot_at   timestamptz NOT NULL DEFAULT now(),
-    update_seq    bigint NOT NULL DEFAULT 0  -- updates folded into this snapshot
+    update_seq    bigint NOT NULL DEFAULT 0, -- highest document_updates.seq folded into this snapshot
+    version       integer NOT NULL DEFAULT 0 -- optimistic concurrency between pods (§5.1)
 );
 
 -- Optional append log (strategy b): durable between snapshots, replayed on recovery.
+-- seq comes from one global identity so concurrent pods never collide.
 CREATE TABLE document_updates (
+    seq           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     document_id   uuid NOT NULL REFERENCES documents(id),
-    seq           bigint NOT NULL,
     update        bytea NOT NULL,
-    created_at    timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (document_id, seq)
+    created_at    timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX ix_document_updates_doc_seq ON document_updates (document_id, seq);
 ```
 
 > The architecture mentions storing canvas docs as **JSONB**. Yjs state is binary, so `bytea`
@@ -132,52 +150,69 @@ CREATE TABLE document_updates (
 > search indexing if needed. Confirm in Open Decisions.
 
 ### 4.1 Redis usage
-- **R2:** SignalR backplane for relaying `Update`/`AwarenessUpdate`; awareness is ephemeral
+- **R2:** Socket.IO backplane for relaying `Update`/`AwarenessUpdate`; awareness is ephemeral
   and lives only in R2/in-memory, never Postgres.
 - **R1:** cache of the active document's latest state vector + recent updates to serve fast
-  `SyncStep1`/`SyncStep2` without a Postgres round-trip while a doc is "hot".
+  `SyncStep1`/`SyncStep2` without a Postgres round-trip while a doc is "hot"; also a per-doc
+  set of connected users (with TTL heartbeat) so "last editor leaves" can be determined across
+  pods.
+- **R3:** `jobs:export` (`canvas.export`), and `jobs:index` (`document.index`) if canvas search
+  is enabled.
 
 ---
 
 ## 5. Internal Design — Edit & Snapshot
 Mirrors the architecture's sequence diagram:
-1. Client A emits `SyncUpdate(documentId, update)`.
-2. Server relays via R2 to `doc:{id}`; other clients receive `Update`.
-3. Server buffers the update (and, in strategy b, appends to `document_updates`).
+1. Client A emits `SyncUpdate({ documentId, update })`.
+2. Server checks editor permission, then (strategy b) inserts the update into
+   `document_updates` and applies it to its in-memory pycrdt doc.
+3. Server emits `Update` to room `doc:{id}` (excluding the sender) via R2; other clients apply it.
 4. **Snapshot trigger** — whichever comes first: every N seconds (default 10) of activity, or
-   every M buffered updates (default 200), or on last-editor-leaves. Server folds buffered
-   updates into `document_state.yjs_state`, refreshes `state_vector`, bumps `update_seq`.
-5. On cold start / first joiner, load `yjs_state` (+ replay `document_updates` for strategy b)
-   to seed the relay.
+   every M updates (default 200), or when the last editor leaves (from the R1 connected-users
+   set). The server folds updates into `document_state.yjs_state`, refreshes `state_vector`,
+   sets `update_seq` to the highest folded `seq`, and deletes folded `document_updates` rows.
+5. On cold start / first joiner on a pod, load `yjs_state` and replay `document_updates` with
+   `seq > update_seq` (strategy b) to seed the pod's in-memory doc.
 
-Snapshotting requires applying Yjs updates server-side; either compute it with a y-crdt .NET
-binding, or store the latest full state the client sends on a debounce. (Open Decision.)
+### 5.1 Multi-pod consistency
+Clients of the same document may be connected to different pods, so each pod's in-memory doc
+only sees its own clients' updates directly. Every pod therefore also applies updates it
+receives from the backplane for documents it has open, so each pod's copy converges (Yjs
+updates are commutative and idempotent). Snapshot writes are guarded by
+`document_state.version` (`UPDATE … WHERE version = :expected`); a pod that loses the race
+reloads and retries. Because merges are commutative, any pod's snapshot is valid — the guard
+only prevents a stale pod from overwriting a newer `update_seq`.
 
 ---
 
 ## 6. Configuration
-Common vars (Conventions §8). Plus `Canvas__SnapshotIntervalSeconds` (10),
-`Canvas__SnapshotEveryUpdates` (200), `Canvas__MaxDocBytes` (e.g. 25 MB),
-`Canvas__AwarenessTimeoutSeconds` (30).
+Common vars (Conventions §8). Plus `CANVAS_SNAPSHOT_INTERVAL_SECONDS` (10),
+`CANVAS_SNAPSHOT_EVERY_UPDATES` (200), `CANVAS_MAX_DOC_BYTES` (e.g. 25 MB),
+`CANVAS_AWARENESS_TIMEOUT_SECONDS` (30).
 
 ## 7. Cross-Cutting
-Auth on the hub connection per Conventions §6 (`access_token` query string). Errors, health,
+Auth on the real-time connection per Conventions §6 (handshake `auth` payload). Errors, health,
 observability per Conventions. Metrics: `canvas_updates_relayed_total`,
 `canvas_snapshots_total`, `canvas_active_docs` gauge, `canvas_awareness_msgs_total`.
 
 ## 8. Non-Functional & Limits
 - Update relay p99 < 500 ms.
-- Max document size cap (`Canvas__MaxDocBytes`) enforced on snapshot.
+- Max document size cap (`CANVAS_MAX_DOC_BYTES`) enforced on snapshot.
 - Awareness is best-effort and lossy by design; updates are not.
-- No update is acknowledged to a peer until relayed; persistence is async to keep latency low,
-  but the append log (strategy b) prevents data loss between snapshots.
+- Durability: in strategy (b) the update is inserted into `document_updates` before it is
+  relayed (a single-row insert, well inside the latency budget), so an acknowledged edit
+  survives a pod crash. Snapshotting is async. In strategy (a), edits since the last snapshot
+  are lost if every pod holding the doc crashes.
 
 ## 9. Open Decisions
 - **Storage strategy:** (a) snapshot-only with periodic client-driven full state, vs.
   (b) snapshot + append log replayed on recovery (stronger durability). Recommend (b).
-- **Server-side Yjs:** use a y-crdt .NET binding to compute snapshots server-side, vs. trust a
-  debounced full-state push from a designated client. Affects correctness on crash.
+- **Server-side Yjs:** this doc assumes pycrdt (required for the state-vector handshake in
+  §3.2). The alternative — trust a debounced full-state push from a designated client and have
+  the server replay full state on join — removes the dependency but weakens crash-correctness
+  and makes joins heavier.
 - **JSONB vs bytea** for `yjs_state` (architecture says JSONB; binary suggests bytea + optional
   derived JSONB for search).
 - Whether canvas content is indexed in Elasticsearch (the architecture lists "canvas content"
-  under search) — requires a derived text projection produced by the Worker.
+  under search) — requires this service to produce a text projection (with pycrdt) and enqueue
+  `document.index` jobs for the Worker.

@@ -3,7 +3,7 @@
 > Channels, threads, messages, reactions, read receipts, and real-time delivery.
 > Read [Platform Conventions](./00-platform-conventions.md) first.
 
-**Status:** Draft · **Runtime:** .NET 10 / ASP.NET Core + SignalR
+**Status:** Draft · **Runtime:** Python 3.14 / FastAPI + python-socketio
 **Owns:** channels, membership, messages, threads, reactions, read receipts
 **Depends on:** PostgreSQL (own DB), Redis Real-time (R2), Redis Cache (R1), Redis Streams (R3)
 
@@ -16,16 +16,20 @@ sub-second real-time delivery.
 
 **Owns:** channels and their membership/permissions, messages, threads, reactions,
 read receipts, typing indicators.
-**Produces:** index jobs to `jobs:index` (R3) for Elasticsearch (consumed by Worker).
-**Does NOT own:** search querying (read path goes to Elasticsearch directly or via a thin
-search endpoint — see §3), file attachments (Asset Service owns blobs; messages reference asset IDs).
+**Produces:** index jobs to `jobs:index` (R3) for Elasticsearch, and mention notifications to
+`jobs:notify` (R3); both consumed by the Worker.
+**Does NOT own:** search indexing (Worker owns the ES index; the read path goes to
+Elasticsearch directly or via a thin search endpoint — see §3), file attachments (Asset Service
+owns blobs; messages reference asset IDs).
 
 ---
 
 ## 2. Runtime & Dependencies
-- ASP.NET Core REST + a SignalR hub (`MessagingHub`) with the R2 backplane (Conventions §6).
-- EF Core + Npgsql.
-- StackExchange.Redis for R1 (hot data), R2 (backplane/pub-sub), R3 (index jobs).
+- FastAPI REST + a Socket.IO server (`messaging` real-time endpoint, mounted at
+  `/realtime/messaging/socket.io`) with the R2 backplane (Conventions §6).
+- SQLAlchemy 2.0 (async) + asyncpg; Alembic migrations.
+- `redis.asyncio` for R1 (hot data) and R3 (index/notify jobs); R2 via `AsyncRedisManager`.
+- `elasticsearch` (async client) only if the `/search/messages` proxy is kept (§9).
 
 ---
 
@@ -38,23 +42,30 @@ search endpoint — see §3), file attachments (Asset Service owns blobs; messag
 | GET | `/channels` | member | List channels visible to the user (cursor paginated). |
 | POST | `/channels` | member | Create channel. |
 | GET | `/channels/{id}` | channel member | Channel detail. |
-| PATCH | `/channels/{id}` | channel admin | Rename / change topic / archive. |
-| DELETE | `/channels/{id}` | channel admin | Soft-delete (archive). |
+| PATCH | `/channels/{id}` | channel admin | Rename / change topic / archive or unarchive (`archived`). |
+| DELETE | `/channels/{id}` | channel admin | Soft-delete (`deleted_at`). |
 | GET | `/channels/{id}/members` | channel member | List members. |
 | POST | `/channels/{id}/members` | channel admin | Add member(s). |
 | DELETE | `/channels/{id}/members/{userId}` | channel admin | Remove member. |
-| GET | `/channels/{id}/messages` | channel member | History, cursor paginated, newest-first. |
-| POST | `/channels/{id}/messages` | channel member | Send message (REST fallback; prefer hub). |
+| GET | `/channels/{id}/messages` | channel member | Top-level history, cursor paginated, newest-first. |
+| POST | `/channels/{id}/messages` | channel member | Send message (REST fallback; prefer real-time). |
 | GET | `/messages/{id}` | channel member | Single message (+ thread root). |
 | PATCH | `/messages/{id}` | author | Edit message. |
-| DELETE | `/messages/{id}` | author or channel admin | Delete message. |
+| DELETE | `/messages/{id}` | author or channel admin | Delete message (tombstone). |
 | GET | `/messages/{id}/thread` | channel member | Replies in a thread (cursor paginated). |
 | POST | `/messages/{id}/reactions` | channel member | Add reaction `{ "emoji": ":+1:" }`. |
 | DELETE | `/messages/{id}/reactions/{emoji}` | channel member | Remove own reaction. |
 | POST | `/channels/{id}/read` | channel member | Mark read up to `{ "messageId": "..." }`. |
-| GET | `/search/messages?q=` | member | Thin proxy to Elasticsearch (optional). |
+| GET | `/search/messages?q=` | member | Thin proxy to Elasticsearch (optional), filtered to channels the caller can read. |
 
-`Message` DTO:
+Internal (`/internal/v1`, service token — Conventions §5.4):
+
+| Method | Path | Scope | Purpose |
+|--------|------|-------|---------|
+| POST | `/retention/sweep` | `messaging:retention` | Hard-delete tombstoned messages / deleted channels past policy (enqueues `message.delete` for ES). |
+| POST | `/reindex` | `messaging:reindex` | Re-enqueue `message.upsert` for all live messages (ES reindex). |
+
+`Message` DTO (Pydantic model in `collabhub-contracts`):
 ```json
 {
   "id": "uuid", "channelId": "uuid", "authorId": "uuid",
@@ -64,23 +75,29 @@ search endpoint — see §3), file attachments (Asset Service owns blobs; messag
   "createdAt": "...", "editedAt": "...|null", "deletedAt": "...|null"
 }
 ```
+Deleted messages are returned as tombstones (`body` empty, `deletedAt` set) so threads and
+history keep their shape.
 
-### 3.2 SignalR Hub — `MessagingHub` (path `/hubs/messaging`)
+### 3.2 Real-time (Socket.IO) — path `/realtime/messaging/socket.io`
 
-**Client → Server**
+**Client → Server events**
 
-| Method | Args | Effect |
-|--------|------|--------|
-| `JoinChannel(channelId)` | guid | Authorize + join group `channel:{id}`. |
-| `LeaveChannel(channelId)` | guid | Leave group. |
-| `SendMessage(channelId, body, threadRootId?, attachmentIds?)` | | Persist + broadcast. Returns the created `Message`. |
-| `EditMessage(messageId, body)` | | Author-only edit + broadcast. |
-| `DeleteMessage(messageId)` | | Author/admin delete + broadcast. |
-| `AddReaction(messageId, emoji)` / `RemoveReaction(messageId, emoji)` | | Broadcast reaction change. |
-| `MarkRead(channelId, messageId)` | | Update read receipt; broadcast to user's other sessions. |
-| `Typing(channelId)` | | Ephemeral; fan out `UserTyping` (not persisted). |
+| Event | Payload | Effect |
+|-------|---------|--------|
+| `JoinChannel` | `{ channelId }` | Authorize + enter room `channel:{id}`. |
+| `LeaveChannel` | `{ channelId }` | Leave room. |
+| `SendMessage` | `{ channelId, body, threadRootId?, attachmentIds?, clientId? }` | Persist + broadcast. Ack returns the created `Message`. |
+| `EditMessage` | `{ messageId, body }` | Author-only edit + broadcast. |
+| `DeleteMessage` | `{ messageId }` | Author/admin delete + broadcast. |
+| `AddReaction` / `RemoveReaction` | `{ messageId, emoji }` | Broadcast reaction change. |
+| `MarkRead` | `{ channelId, messageId }` | Update read receipt; broadcast to user's other sessions (room `user:{userId}`). |
+| `Typing` | `{ channelId }` | Ephemeral; fan out `UserTyping` (not persisted). |
 
-**Server → Client (events)**
+Every connection also enters a private room `user:{userId}` on connect, used for per-user
+fan-out (read receipts, notifications). Errors are returned in the ack as a Problem Details
+object (Conventions §4.2).
+
+**Server → Client events**
 
 | Event | Payload |
 |-------|---------|
@@ -90,8 +107,9 @@ search endpoint — see §3), file attachments (Asset Service owns blobs; messag
 | `ReactionChanged` | `{ messageId, emoji, count, userId, added }` |
 | `ReadReceiptUpdated` | `{ channelId, userId, messageId }` |
 | `UserTyping` | `{ channelId, userId }` |
+| `NotificationReceived` | `{ kind, data }` — emitted by the Worker to room `user:{userId}` (Worker doc §3) |
 
-Groups and naming follow Conventions §6. Presence (online/away) is published to R2 and
+Rooms and naming follow Conventions §6. Presence (online/away) is published to R2 and
 mirrored to the Canvas service's presence as needed (shared R2).
 
 ---
@@ -108,10 +126,13 @@ CREATE TABLE channels (
     created_by   uuid NOT NULL,
     created_at   timestamptz NOT NULL DEFAULT now(),
     updated_at   timestamptz NOT NULL DEFAULT now(),
-    archived_at  timestamptz NULL,
-    version      integer NOT NULL DEFAULT 0,
-    UNIQUE (workspace_id, name) WHERE kind = 'public'
+    archived_at  timestamptz NULL,                -- read-only, reversible
+    deleted_at   timestamptz NULL,                -- soft delete (Conventions §3)
+    version      integer NOT NULL DEFAULT 0
 );
+-- Partial uniqueness must be a unique index (table constraints cannot have WHERE).
+CREATE UNIQUE INDEX ux_channels_public_name
+    ON channels (workspace_id, name) WHERE kind = 'public' AND deleted_at IS NULL;
 
 CREATE TABLE channel_members (
     channel_id   uuid NOT NULL REFERENCES channels(id),
@@ -131,9 +152,11 @@ CREATE TABLE messages (
     attachments    uuid[] NOT NULL DEFAULT '{}',     -- Asset service IDs
     created_at     timestamptz NOT NULL DEFAULT now(),
     edited_at      timestamptz NULL,
-    deleted_at     timestamptz NULL
+    deleted_at     timestamptz NULL,
+    version        integer NOT NULL DEFAULT 0        -- optimistic concurrency + ES external version
 );
-CREATE INDEX ix_messages_channel_time ON messages (channel_id, id DESC) WHERE deleted_at IS NULL;
+-- Channel history = top-level messages only (tombstones included).
+CREATE INDEX ix_messages_channel_time ON messages (channel_id, id DESC) WHERE thread_root_id IS NULL;
 CREATE INDEX ix_messages_thread ON messages (thread_root_id, id) WHERE thread_root_id IS NOT NULL;
 
 CREATE TABLE reactions (
@@ -147,35 +170,44 @@ CREATE TABLE reactions (
 
 Threading is single-level: a reply sets `thread_root_id` to the top-level message; replies to
 replies still point at the root. Read state is a per-member pointer (`last_read_id`); unread
-counts are derived (messages with `id > last_read_id`).
+counts are derived (top-level messages with `id > last_read_id`, which works because UUID v7
+sorts by creation time).
 
 ### 4.1 Redis usage
-- **R1:** cache channel membership sets and recent-message windows for fast hub authorization.
-- **R2:** SignalR backplane + presence pub/sub.
-- **R3:** `jobs:index` — one job per created/edited/deleted message for ES sync.
+- **R1:** cache channel membership sets and recent-message windows for fast real-time
+  authorization.
+- **R2:** Socket.IO backplane (`AsyncRedisManager`) + presence pub/sub.
+- **R3:** `jobs:index` — one job per created/edited/deleted message for ES sync;
+  `jobs:notify` — one job per @mention.
 
 ---
 
 ## 5. Internal Design — Send Message
 Mirrors the architecture's sequence diagram:
-1. Client calls `SendMessage` on the hub.
-2. Persist to `messages` (PostgreSQL).
-3. Broadcast `MessageReceived` to `channel:{id}` via R2 backplane.
-4. `XADD jobs:index` with payload `{ messageId, op: "upsert" }`.
-5. Worker consumes and indexes into Elasticsearch (Worker doc owns the mapping).
+1. Client emits `SendMessage`.
+2. Persist to `messages` (PostgreSQL) and commit.
+3. Emit `MessageReceived` to room `channel:{id}` (fans out to all pods via R2); return the
+   `Message` in the ack.
+4. `XADD jobs:index` with type `message.upsert` and a payload carrying everything the index
+   needs — `{ messageId, channelId, workspaceId, authorId, body, createdAt, version }` — so the
+   Worker never reads this service's database.
+5. Worker consumes and indexes into Elasticsearch using `version` as the ES external version,
+   so out-of-order jobs cannot overwrite newer state (Worker doc owns the mapping).
 
-Edits/deletes follow the same persist → broadcast → enqueue(`op: upsert|delete`) pattern.
+Edits follow the same persist → broadcast → enqueue(`message.upsert`) pattern with the bumped
+`version`; deletes enqueue `message.delete` with `{ messageId, version }`.
 
 ---
 
 ## 6. Configuration
-Common vars (Conventions §8): owns `ConnectionStrings__Postgres`, uses `Redis__Cache`,
-`Redis__Realtime`, `Redis__Streams`. Plus `Messaging__MaxBodyChars` (default 8000),
-`Messaging__MaxAttachments` (default 10).
+Common vars (Conventions §8): owns `POSTGRES_DSN`, uses `REDIS_CACHE_URL`,
+`REDIS_REALTIME_URL`, `REDIS_STREAMS_URL`. Plus `MESSAGING_MAX_BODY_CHARS` (default 8000),
+`MESSAGING_MAX_ATTACHMENTS` (default 10), `ELASTICSEARCH_URL` (only if the search proxy is
+enabled).
 
 ## 7. Cross-Cutting
 Auth, errors, pagination, observability, health per Conventions. Metrics:
-`messages_sent_total`, `messages_edited_total`, `reactions_total`, hub connection gauge.
+`messages_sent_total`, `messages_edited_total`, `reactions_total`, real-time connection gauge.
 
 ## 8. Non-Functional & Limits
 - Real-time delivery p99 < 500 ms end-to-end.
